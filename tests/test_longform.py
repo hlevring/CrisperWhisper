@@ -5,7 +5,10 @@ import pytest
 
 from crisperwhisper.longform.base import LongformConfig, make_chunks
 from crisperwhisper.longform.chunked_lcs import _longest_common_subsequence
-from crisperwhisper.longform.continuation import _overlap_drop_index
+from crisperwhisper.longform.continuation import (
+    _overlap_drop_index,
+    next_continuation_cursor,
+)
 from crisperwhisper.longform.token_lcs import _find_longest_common_token_sequence
 from crisperwhisper.result import WordTimestamp
 
@@ -161,6 +164,116 @@ class TestOverlapDrop:
             timestamp_aware_drop=True, is_last=False,
         )
         assert keep == 3
+
+
+class TestNextContinuationCursor:
+    """Cursor advance: fixed stride vs early-seek after mid-chunk stop."""
+
+    @staticmethod
+    def _mel_with_speech_after(speech_from_s: float, duration_s: float = 30.0):
+        """Log-mel whose mean energy is low before *speech_from_s*, high after."""
+        n_frames = int(duration_s / 0.01)
+        energy = np.full(n_frames, -5.0, dtype=np.float32)
+        lo = max(int(speech_from_s / 0.01), 0)
+        energy[lo:] = 5.0
+        # Shape [n_mels, T] — early_eot averages over mel bins.
+        return np.broadcast_to(energy, (80, n_frames)).copy()
+
+    def test_stride_when_decode_reached_overlap(self):
+        nxt = next_continuation_cursor(
+            start_sec=0.0,
+            audio_duration_sec=90.0,
+            stride=26.0,
+            chunk_duration=30.0,
+            last_word_end=28.0,
+            is_last=False,
+            mel=self._mel_with_speech_after(0.0),
+        )
+        assert nxt == pytest.approx(26.0)
+
+    def test_seek_when_early_stop_leaves_speech(self):
+        # Soundation-shaped: stop at ~8.6s local with speech continuing.
+        # Quiet prefix must be large enough for the mel percentile gate to work.
+        mel = self._mel_with_speech_after(8.0)
+        nxt = next_continuation_cursor(
+            start_sec=26.0,
+            audio_duration_sec=213.0,
+            stride=26.0,
+            chunk_duration=30.0,
+            last_word_end=8.58,
+            is_last=False,
+            mel=mel,
+            seek_tail_min=4.0,
+            seek_pad_sec=0.35,
+            min_advance_sec=0.5,
+        )
+        # 26 + 8.58 - 0.35 = 34.23 (not 52).
+        assert nxt == pytest.approx(34.23)
+        assert nxt < 52.0
+
+    def test_no_seek_when_only_silence_remains(self):
+        # First half speech, second half silence; last word at 12s -> gap ~0.
+        mel = self._mel_with_speech_after(0.0)
+        cut = int(12.0 / 0.01)
+        mel[:, cut:] = -5.0
+        # Re-introduce quiet head so percentiles still have contrast.
+        mel[:, : int(5.0 / 0.01)] = -5.0
+        mel[:, int(5.0 / 0.01) : cut] = 5.0
+        nxt = next_continuation_cursor(
+            start_sec=0.0,
+            audio_duration_sec=90.0,
+            stride=26.0,
+            chunk_duration=30.0,
+            last_word_end=12.0,
+            is_last=False,
+            mel=mel,
+            seek_tail_min=4.0,
+        )
+        assert nxt == pytest.approx(26.0)
+
+    def test_min_advance_floor(self):
+        # No mel: any stop before stride seeks; pad would move cursor backwards
+        # so the min-advance floor must win.
+        nxt = next_continuation_cursor(
+            start_sec=10.0,
+            audio_duration_sec=90.0,
+            stride=26.0,
+            chunk_duration=30.0,
+            last_word_end=0.2,
+            is_last=False,
+            mel=None,
+            seek_pad_sec=0.35,
+            min_advance_sec=0.5,
+        )
+        # seek would be 10 + 0.2 - 0.35 = 9.85 < floor 10.5
+        assert nxt == pytest.approx(10.5)
+
+    def test_seek_mel_needs_contrast(self):
+        # Mel gate needs a real quiet/speech contrast (10th pct not already loud).
+        mel = self._mel_with_speech_after(12.0)  # first 12s quiet (~40% of window)
+        nxt = next_continuation_cursor(
+            start_sec=26.0,
+            audio_duration_sec=213.0,
+            stride=26.0,
+            chunk_duration=30.0,
+            last_word_end=8.58,
+            is_last=False,
+            mel=mel,
+            seek_tail_min=4.0,
+            seek_pad_sec=0.35,
+        )
+        assert nxt == pytest.approx(34.23)
+
+    def test_last_chunk_returns_none(self):
+        assert next_continuation_cursor(
+            start_sec=80.0,
+            audio_duration_sec=90.0,
+            stride=26.0,
+            chunk_duration=30.0,
+            last_word_end=5.0,
+            is_last=True,
+            mel=self._mel_with_speech_after(0.0),
+        ) is None
 
 
 class TestLongestCommonSubsequence:

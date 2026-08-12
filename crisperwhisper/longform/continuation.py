@@ -16,6 +16,7 @@ import numpy as np
 from crisperwhisper.fallback import decode_with_coverage_fallback, word_count
 from crisperwhisper.longform.base import LongformConfig, make_chunks
 from crisperwhisper.longform.early_eot import (
+    _speech_active_after,
     engine_supports_recovery,
     recover_early_eot,
 )
@@ -30,6 +31,75 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16_000
+# When a mid-chunk early stop leaves speech uncovered, re-open the next window
+# this many seconds before the last word end so continuation context re-hears it.
+DEFAULT_SEEK_PAD_SEC = 0.35
+# Floor on cursor movement so a stuck decode cannot loop forever.
+DEFAULT_MIN_CURSOR_ADVANCE_SEC = 0.5
+
+
+def _last_placeable_end(word_ts: list[WordTimestamp]) -> float | None:
+    """Chunk-local end time of the last placeable word, or ``None``."""
+    ends = [float(wt.end) for wt in word_ts if wt.end is not None]
+    return max(ends) if ends else None
+
+
+def next_continuation_cursor(
+    *,
+    start_sec: float,
+    audio_duration_sec: float,
+    stride: float,
+    chunk_duration: float,
+    last_word_end: float | None,
+    is_last: bool,
+    mel=None,
+    seek_tail_min: float | None = None,
+    seek_pad_sec: float = DEFAULT_SEEK_PAD_SEC,
+    min_advance_sec: float = DEFAULT_MIN_CURSOR_ADVANCE_SEC,
+) -> float | None:
+    """Return the next window start (global seconds), or ``None`` if done.
+
+    Normal advance is ``+stride``.  When a non-final chunk stops before the
+    stride boundary *and* speech-active audio remains after the last word
+    (same mel gate as early-EOT recovery), advance from that word end instead
+    so fixed-stride windows cannot skip undecoded speech after a confident
+    premature EOT.
+    """
+    if is_last:
+        return None
+    if start_sec + min_advance_sec >= audio_duration_sec - 1e-9:
+        return None
+
+    overlap = max(chunk_duration - stride, 0.0)
+    if seek_tail_min is None:
+        seek_tail_min = overlap if overlap > 0 else 4.0
+
+    seek_early = False
+    if last_word_end is not None and last_word_end < stride:
+        if mel is not None:
+            gap = _speech_active_after(mel, last_word_end)
+            seek_early = gap >= seek_tail_min
+        else:
+            # No mel: treat a stop clearly before the overlap region as early.
+            seek_early = last_word_end < stride - 1e-6
+
+    if seek_early and last_word_end is not None:
+        next_cursor = start_sec + last_word_end - seek_pad_sec
+        logger.info(
+            "Continuation seek: early stop at +%.2fs (stride=%.0fs) -> "
+            "next window @ %.2fs",
+            last_word_end, stride, max(next_cursor, start_sec + min_advance_sec),
+        )
+    else:
+        next_cursor = start_sec + stride
+
+    floor = start_sec + min_advance_sec
+    if next_cursor < floor:
+        next_cursor = floor
+    if next_cursor >= audio_duration_sec - 1e-9:
+        return None
+    return next_cursor
+
 
 
 def _overlap_drop_index(
@@ -217,13 +287,13 @@ def continuation_transcribe_with_word_timestamps(
 
     engine.enable_attention(alignment_heads)
 
-    chunks = make_chunks(audio, config)
-    n_chunks = len(chunks)
+    audio_duration_sec = len(audio) / SAMPLE_RATE
+    chunk_samples = int(config.chunk_duration * SAMPLE_RATE)
 
     logger.info(
-        "Continuation longform (+timestamps): %.1fs -> %d chunk(s) "
-        "(stride=%.0fs, overlap=%.0fs)",
-        len(audio) / SAMPLE_RATE, n_chunks,
+        "Continuation longform (+timestamps): %.1fs, cursor windows "
+        "(stride=%.0fs, overlap=%.0fs, early-seek enabled)",
+        audio_duration_sec,
         config.stride, config.chunk_duration - config.stride,
     )
 
@@ -231,13 +301,22 @@ def continuation_transcribe_with_word_timestamps(
     chunk_results: list[ChunkResult] = []
     global_word_timestamps: list[WordTimestamp] = []
 
-    for i, chunk in enumerate(chunks):
-        is_last = i == n_chunks - 1
-        start_sec = i * config.stride
+    cursor = 0.0
+    chunk_idx = 0
+    while cursor < audio_duration_sec - 1e-9:
+        start_sample = int(cursor * SAMPLE_RATE)
+        if start_sample >= len(audio):
+            break
+        chunk = audio[start_sample : start_sample + chunk_samples]
+        if len(chunk) == 0:
+            break
+
+        start_sec = cursor
         chunk_dur = len(chunk) / SAMPLE_RATE
         end_sec = start_sec + chunk_dur
+        is_last = start_sample + len(chunk) >= len(audio)
 
-        if i == 0:
+        if chunk_idx == 0:
             context_text = None
         else:
             ctx_words = confirmed_words[-config.context_words:] if confirmed_words else []
@@ -315,14 +394,28 @@ def continuation_transcribe_with_word_timestamps(
                 )
 
         words = [wt.word for wt in word_ts_local]
+        last_end = _last_placeable_end(word_ts_local)
 
         if not words:
-            logger.warning("Chunk %d/%d produced empty output.", i + 1, n_chunks)
+            logger.warning("Chunk %d produced empty output @ %.2fs.", chunk_idx + 1, start_sec)
             chunk_results.append(ChunkResult(
-                chunk_idx=i, start_sec=round(start_sec, 2),
+                chunk_idx=chunk_idx, start_sec=round(start_sec, 2),
                 end_sec=round(end_sec, 2), text="",
                 context=context_text, is_last=is_last,
             ))
+            nxt = next_continuation_cursor(
+                start_sec=start_sec,
+                audio_duration_sec=audio_duration_sec,
+                stride=config.stride,
+                chunk_duration=config.chunk_duration,
+                last_word_end=None,
+                is_last=is_last,
+                mel=mel,
+            )
+            if nxt is None:
+                break
+            cursor = nxt
+            chunk_idx += 1
             continue
 
         # Overlap-aware boundary: drop trailing words only when the next window
@@ -351,7 +444,7 @@ def continuation_transcribe_with_word_timestamps(
             ))
 
         chunk_results.append(ChunkResult(
-            chunk_idx=i,
+            chunk_idx=chunk_idx,
             start_sec=round(start_sec, 2),
             end_sec=round(end_sec, 2),
             text=" ".join(safe_words),
@@ -360,10 +453,25 @@ def continuation_transcribe_with_word_timestamps(
         ))
 
         logger.info(
-            "Chunk %d/%d: %d words (%d confirmed, %d timed)",
-            i + 1, n_chunks, len(words), len(safe_words),
+            "Chunk %d @ %.2fs: %d words (%d confirmed, %d timed)",
+            chunk_idx + 1, start_sec, len(words), len(safe_words),
             sum(1 for wt in safe_word_ts if wt.start is not None),
         )
+
+        nxt = next_continuation_cursor(
+            start_sec=start_sec,
+            audio_duration_sec=audio_duration_sec,
+            stride=config.stride,
+            chunk_duration=config.chunk_duration,
+            last_word_end=last_end,
+            is_last=is_last,
+            mel=mel,
+            seek_tail_min=config.early_eot.tail_min_nonfinal,
+        )
+        if nxt is None:
+            break
+        cursor = nxt
+        chunk_idx += 1
 
     # Monotonize at chunk seams: each word's start can't precede the
     # previous word's end.  Keeps the timeline strictly forward-going
@@ -450,29 +558,38 @@ def continuation_transcribe_dual(
     if capture_attn:
         engine.enable_attention(alignment_heads)
 
-    chunks = make_chunks(audio, config)
-    n_chunks = len(chunks)
+    audio_duration_sec = len(audio) / SAMPLE_RATE
+    chunk_samples = int(config.chunk_duration * SAMPLE_RATE)
     n_modes = len(modes)
 
     logger.info(
-        "Continuation longform dual (%s): %.1fs -> %d chunk(s)",
-        ",".join(modes), len(audio) / SAMPLE_RATE, n_chunks,
+        "Continuation longform dual (%s): %.1fs, cursor windows",
+        ",".join(modes), audio_duration_sec,
     )
 
     confirmed: list[list[str]] = [[] for _ in modes]
     chunk_results: list[list[ChunkResult]] = [[] for _ in modes]
     global_ts: list[list[WordTimestamp]] = [[] for _ in modes]
 
-    for i, chunk in enumerate(chunks):
-        is_last = i == n_chunks - 1
-        start_sec = i * config.stride
+    cursor = 0.0
+    chunk_idx = 0
+    while cursor < audio_duration_sec - 1e-9:
+        start_sample = int(cursor * SAMPLE_RATE)
+        if start_sample >= len(audio):
+            break
+        chunk = audio[start_sample : start_sample + chunk_samples]
+        if len(chunk) == 0:
+            break
+
+        start_sec = cursor
         chunk_dur = len(chunk) / SAMPLE_RATE
         end_sec = start_sec + chunk_dur
+        is_last = start_sample + len(chunk) >= len(audio)
 
         prompts: list[list[int]] = []
         contexts: list[str | None] = []
         for j, mode in enumerate(modes):
-            if i == 0:
+            if chunk_idx == 0:
                 ctx = None
             else:
                 ctx_words = (
@@ -502,6 +619,7 @@ def continuation_transcribe_dual(
         # against its best sibling row right away (no mel, no extra decode).
         base_counts = [word_count(engine, decoded[j][0]) for j in range(n_modes)]
 
+        mode_last_ends: list[float | None] = []
         for j, mode in enumerate(modes):
             gen_ids, attention = decoded[j]
 
@@ -554,20 +672,21 @@ def continuation_transcribe_dual(
                 )
                 words = raw.split()
 
+            mode_last_ends.append(_last_placeable_end(word_ts_local))
+
             if not words:
                 logger.warning(
-                    "Chunk %d/%d (%s) produced empty output.",
-                    i + 1, n_chunks, mode,
+                    "Chunk %d (%s) produced empty output @ %.2fs.",
+                    chunk_idx + 1, mode, start_sec,
                 )
                 chunk_results[j].append(ChunkResult(
-                    chunk_idx=i, start_sec=round(start_sec, 2),
+                    chunk_idx=chunk_idx, start_sec=round(start_sec, 2),
                     end_sec=round(end_sec, 2), text="",
                     context=contexts[j], is_last=is_last,
                 ))
                 continue
 
-            # Overlap-aware boundary per mode (independent -- fixed stride means
-            # no shared-seek coupling between modes).
+            # Overlap-aware boundary per mode.
             if capture_attn:
                 keep = _overlap_drop_index(
                     word_ts_local,
@@ -599,13 +718,32 @@ def continuation_transcribe_dual(
                     ))
 
             chunk_results[j].append(ChunkResult(
-                chunk_idx=i,
+                chunk_idx=chunk_idx,
                 start_sec=round(start_sec, 2),
                 end_sec=round(end_sec, 2),
                 text=" ".join(safe_words),
                 context=contexts[j],
                 is_last=is_last,
             ))
+
+        # Shared audio cursor: if any mode stopped early with speech left, seek
+        # from the earliest such last-word end so no mode leaves a hole.
+        seek_ends = [e for e in mode_last_ends if e is not None]
+        joint_last = min(seek_ends) if seek_ends else None
+        nxt = next_continuation_cursor(
+            start_sec=start_sec,
+            audio_duration_sec=audio_duration_sec,
+            stride=config.stride,
+            chunk_duration=config.chunk_duration,
+            last_word_end=joint_last,
+            is_last=is_last,
+            mel=mel if capture_attn else None,
+            seek_tail_min=config.early_eot.tail_min_nonfinal,
+        )
+        if nxt is None:
+            break
+        cursor = nxt
+        chunk_idx += 1
 
     out: list[tuple[str, list[ChunkResult], list[WordTimestamp]]] = []
     for j in range(n_modes):
